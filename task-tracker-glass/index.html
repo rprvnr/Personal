@@ -966,6 +966,7 @@ window.TASKS_UI = "glass";
   }
 
   /* ---------- Saving: one document in the artifact's database. No page reloads; taps apply instantly. ---------- */
+  var dbDoc = null;
   var dbRef = null, writing = false, dirty = false, loaded = false;
   function stable(v) {
     if (Array.isArray(v)) return "[" + v.map(stable).join(",") + "]";
@@ -981,11 +982,21 @@ window.TASKS_UI = "glass";
     clearTimeout(saveTimer);
     saveTimer = setTimeout(flush, 250);
   }
+  /* One snapshot a day in backups/<date>, so a bad overwrite can always be rolled back. */
+  var backedUp = null;
+  function backupOnce(body) {
+    var day = today(); if (backedUp === day || !dbDoc) return; backedUp = day;
+    try { dbDoc("backups/" + day).set(body).catch(function () { backedUp = null; }); } catch (e) { backedUp = null; }
+  }
   function flush(retried) {
     if (!dbRef) { if (canSave !== null) setSync("warn", "Not saved"); return; }
     if (writing || !dirty) return;
+    /* Wait for the server's copy first, and refuse to write a copy older than the server's (fewer ids handed out). */
+    if (!serverSeen) { setSync("busy", "Syncing"); clearTimeout(saveTimer); saveTimer = setTimeout(flush, 1000); return; }
+    if ((state.nextId || 0) < serverNextId) { dirty = false; setSync("warn", "Newer data elsewhere — reopen the page"); return; }
     dirty = false; writing = true;
     var body = JSON.parse(JSON.stringify(state));
+    backupOnce(body);
     dbRef.set(body).then(function () {
       writing = false;
       if (dirty) flush(); else setSync("ok", "Saved");
@@ -998,8 +1009,13 @@ window.TASKS_UI = "glass";
       setSync("warn", "Couldn't save — tap again");
     });
   }
+  /* Never save on the strength of a copy cached on this device: it can be days old, and saving it
+     would overwrite newer tasks added elsewhere. Only a snapshot from the server unlocks saving. */
+  var serverSeen = false, serverNextId = 0;
   function applyRemote(snap) {
     if (snap.metadata && snap.metadata.hasPendingWrites) return;
+    var fromCache = !!(snap.metadata && snap.metadata.fromCache);
+    if (!fromCache) { serverSeen = true; if (snap.exists) { var sd = snap.data(); serverNextId = Math.max(serverNextId, (sd && sd.nextId) || 0); } }
     if (writing || dirty) return;
     var first = !loaded; loaded = true;
     if (!snap.exists) { if (first) { fixState(); normalize(); render(); } return; }
@@ -1009,7 +1025,7 @@ window.TASKS_UI = "glass";
     state = incoming;
     fixState(); normalize();
     render();
-    if (stable(state) !== before) changed();
+    if (stable(state) !== before && !fromCache) changed();
   }
 
   /* ---------- Inbox scan: Outlook + Teams via the viewer's Microsoft 365 connector, Claude picks the action items ---------- */
@@ -1326,6 +1342,7 @@ window.TASKS_UI = "glass";
   document.getElementById("toastUndo").addEventListener("click", function () {
     if (!undoSnap) return;
     state = JSON.parse(undoSnap); undoSnap = null;
+    state.nextId = Math.max(state.nextId || 0, serverNextId);
     document.getElementById("toast").classList.remove("show");
     openId = null; editId = null; changed();
   });
@@ -1674,7 +1691,7 @@ window.TASKS_UI = "glass";
     }
     window.claude.use("db").then(function (db) {
       if (!db) { fallback("View only"); return; }
-      dbRef = db.doc("app/state"); canSave = true; setSync("ok", "Synced");
+      dbRef = db.doc("app/state"); dbDoc = function (path) { return db.doc(path); }; canSave = true; setSync("ok", "Synced");
       var timer = setTimeout(function () { if (!loaded) fallback("Can't reach your data yet"); }, 10000);
       dbRef.onSnapshot(function (snap) {
         if (!snap.metadata || !snap.metadata.fromCache) clearTimeout(timer);
