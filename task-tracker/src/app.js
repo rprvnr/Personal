@@ -296,7 +296,43 @@
     return h;
   }
 
+  /* Glass: tint the colour fields behind the page (and the accent) from the colours actually on screen,
+     weighted by how many rows carry each one: section dots, project colours, Today's star, routines. */
+  function hexOf(c, cs) {
+    c = String(c || "").trim();
+    var m = c.match(/^var\((--[\w-]+)\)$/); if (m) c = cs.getPropertyValue(m[1]).trim();
+    return /^#[0-9a-f]{6}$/i.test(c) ? c : null;
+  }
+  function lum(hex) {
+    var v = [1, 3, 5].map(function (i) { var x = parseInt(hex.substr(i, 2), 16) / 255; return x <= .03928 ? x / 12.92 : Math.pow((x + .055) / 1.055, 2.4); });
+    return .2126 * v[0] + .7152 * v[1] + .0722 * v[2];
+  }
+  var lastPaint = "";
+  function paintBackdrop() {
+    if (UI !== "glass" || !loaded) return;
+    var cs = getComputedStyle(document.documentElement), w = {}, secC = {};
+    SECS.forEach(function (x) { secC[x.key] = x.c; });
+    function add(c, n) { var hx = hexOf(c, cs); if (hx) w[hx] = (w[hx] || 0) + n; }
+    if (filter === "daily") { add("var(--done)", 3); state.routines.forEach(function (r) { add(rcount(r, keyFor(dayOffset)) >= r.times ? "var(--done)" : "var(--now)", 1); }); }
+    else state.tasks.forEach(function (t) {
+      if (!visible(t) || (isDoneSec(t.sec) && !(t.doneAt && t.doneAt >= weekAgo()))) return;
+      if (isToday(t)) { add("var(--today)", 2); return; }
+      if (filter === "work" && t.proj && !isDoneSec(t.sec)) { add(pColor(findP(t.proj)), 1); return; }
+      if (filter === "work" && !isDoneSec(t.sec)) { var bk = WBUCKETS.filter(function (x) { return x.b === bucketOf(t); })[0]; add(bk ? bk.c : secC[t.sec], 1); return; }
+      add(secC[t.sec], isDoneSec(t.sec) ? .5 : 1);
+    });
+    if (filter === "work" && (state.inbox.items || []).length) add("var(--inbox)", state.inbox.items.length);
+    var top = Object.keys(w).sort(function (a, b) { return w[b] - w[a]; });
+    var fall = { personal: ["var(--now)", "var(--next)", "var(--done)"], work: ["var(--now)", "var(--later)", "var(--inbox)"], shop: ["var(--shop)", "var(--done)", "var(--now)"], daily: ["var(--done)", "var(--now)", "var(--later)"] }[filter] || [];
+    fall.forEach(function (c) { var hx = hexOf(c, cs); if (hx && top.indexOf(hx) < 0) top.push(hx); });
+    var key = top.slice(0, 3).join(","); if (key === lastPaint) return; lastPaint = key;
+    var rs = document.documentElement.style;
+    rs.setProperty("--g1", top[0]); rs.setProperty("--g2", top[1] || top[0]); rs.setProperty("--g3", top[2] || top[1] || top[0]);
+    rs.setProperty("--accent", top[0]); rs.setProperty("--accent-ink", lum(top[0]) > .4 ? "#000" : "#fff");
+  }
+
   function render() {
+    setTimeout(paintBackdrop, 0);
     var dateStr = new Date().toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
     var h = '<header class="bar">';
     var tally = "";
@@ -340,7 +376,6 @@
     else (filter === "shop" ? SHOP_SECS : TASK_SECS).forEach(function (s) { h += secHtml(s); });
 
     var oldIn = document.getElementById("addInput"), keep = oldIn ? oldIn.value : "", hadFocus = oldIn && document.activeElement === oldIn;
-    if (!addOpen) h += '<button type="button" class="fab" data-addopen="1" aria-label="' + (filter === "shop" ? "Add item" : "Add task") + '">' + PLUS + "</button>";
     root.innerHTML = h;
     var newIn = document.getElementById("addInput");
     if (newIn && keep && !clearAdd) newIn.value = keep;
@@ -489,6 +524,7 @@
            (url ? '<a href="' + esc(url) + '" target="_blank" rel="noopener">Open ↗</a>' : "") + "</div>" +
            '<div class="seg"><button class="chip" style="--c:var(--now)" data-take="' + s.id + '" data-to="now"><span class="d"></span>' + (s.due ? "Add · " + esc(relDue(s.due)) : "Add · This week") + "</button>" +
            '<button class="chip" style="--c:var(--later)" data-take="' + s.id + '" data-to="next"><span class="d"></span>Coming up</button>' +
+           '<button class="chip" style="--c:var(--done)" data-sdone="' + s.id + '"><span class="d"></span>Already done</button>' +
            '<button class="chip" data-skip="' + s.id + '">Not mine / dismiss</button></div></li>';
     });
     h += "</ul>";
@@ -586,14 +622,25 @@
       showToast(lastPick ? "All of today's picks done 🎉" : (toShop ? "Bought: " : "Done: ") + t.text, snap); changed();
     }, swiped ? 280 : 520);
   }
-  function snoozeTask(t, li) {
+  /* Moving a task by hand to Next or Later: drop a date that would pull it straight back into Now
+     (normalize() promotes anything due today or earlier, so the move used to bounce). */
+  function moveSec(t, sec) {
+    var cleared = false;
+    if ((sec === "next" || sec === "later") && t.due && t.due <= (sec === "later" ? addDays(today(), 7) : today())) { delete t.due; cleared = true; }
+    if (sec !== "now") delete t.star;
+    t.sec = sec;
+    return cleared;
+  }
+  function secLabel(k) { for (var i = 0; i < SECS.length; i++) if (SECS[i].key === k) return SECS[i].label; return k; }
+  function snoozeTask(t, li, toLater) {
     var snap = snapshot();
     buzz(10);
     if (li) li.classList.add("leaving", "left");
     setTimeout(function () {
+      openId = null; editId = null;
+      if (toLater) { moveSec(t, "later"); showToast("Moved to Later: " + t.text, snap); changed(); return; }
       t.due = addDays(today(), 1); delete t.star;
       if (t.sec === "now") t.sec = "next";
-      openId = null; editId = null;
       showToast("Moved to tomorrow: " + t.text, snap); changed();
     }, 260);
   }
@@ -803,6 +850,7 @@
     var cutoff = addDays(today(), -60);
     state.inbox.dismissed = d.filter(function (x) { return x.at >= cutoff; }).slice(-150);
   }
+  function threadSubject(sub) { return String(sub || "").toLowerCase().replace(/^\s*((re|fw|fwd|aw|wg)\s*:\s*)+/g, "").replace(/\s+/g, " ").trim(); }
   function hashKey(s) { var h = 5381; s = String(s); for (var i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0; return (h >>> 0).toString(36); }
 
   function scan() {
@@ -820,21 +868,30 @@
       return Promise.allSettled([
         fetchAll(mcp, "outlook_email_search", { query: "*", afterDateTime: since, limit: 25 }, 2),
         fetchAll(mcp, "chat_message_search", { query: "*", afterDateTime: since, limit: 25 }, 3),
-        fetchFlow(mcp, sinceFlow)
+        fetchFlow(mcp, sinceFlow),
+        /* His own replies, so "done, sent it over" in a thread cancels the request above it. */
+        fetchAll(mcp, "outlook_email_search", { folderName: "Sent Items", afterDateTime: since, limit: 25 }, 1)
       ]);
     }).then(function (res) {
       var msgs = [], fails = [], counts = [0, 0, 0], skippedOthers = 0;
       var names = ["email", "Teams", "Wispr Flow"], servers = [M365, M365, FLOW];
-      if (res[0].status === "fulfilled") res[0].value.forEach(function (m) { counts[0]++;
-        msgs.push({ key: "e:" + (m.id || m.internetMessageId || m.subject), source: "Email", from: m.senderName || m.sender || "", subject: m.subject || "", text: m.summary || "", link: m.webLink || "", at: m.receivedDateTime || "", kind: "email" });
-      });
+      var gotMail = {};
+      function addMail(m, sent) {
+        var key = "e:" + (m.id || m.internetMessageId || m.subject);
+        if (gotMail[key]) return; gotMail[key] = 1;
+        var fromName = m.senderName || m.sender || "", mine = sent || ME.test(fromName);
+        msgs.push({ key: key, source: "Email", from: mine ? "Praveen (you)" : fromName, mine: mine, subject: m.subject || "", text: m.summary || "", link: m.webLink || "",
+                    at: m.receivedDateTime || m.sentDateTime || "", chat: "mail:" + (m.conversationId || threadSubject(m.subject)), kind: mine ? "email Praveen sent" : "email" });
+      }
+      if (res[0].status === "fulfilled") res[0].value.forEach(function (m) { counts[0]++; addMail(m, false); });
+      if (res[3] && res[3].status === "fulfilled") res[3].value.forEach(function (m) { addMail(m, true); });
       if (res[1].status === "fulfilled") res[1].value.forEach(function (m) { counts[1]++;
         var fromName = (m.from && m.from.displayName) || "", mine = ME.test(fromName);
         msgs.push({ key: "t:" + (m.id || m.webUrl), source: "Teams", from: mine ? "Praveen (you)" : fromName, mine: mine, subject: m.subject || "", text: m.summary || "",
                     link: m.webUrl || "", at: m.createdDateTime || "", chat: m.chatId || "", kind: chatKind(m.chatId) });
       });
       if (res[2].status === "fulfilled") res[2].value.forEach(function (m) { counts[2]++; msgs.push(m); });
-      res.forEach(function (x, i) { if (x.status !== "fulfilled") fails.push(i); });
+      res.slice(0, 3).forEach(function (x, i) { if (x.status !== "fulfilled") fails.push(i); });
       if (fails.length === 3) throw res[0].reason;
       var partial = fails.map(function (i) { return " " + names[i] + " couldn't be read: " + mcpMessage(res[i].reason, servers[i]); }).join("");
       var read = "Read " + [
@@ -844,7 +901,7 @@
       ].join(", ") + ". ";
       var flowOk = res[2].status === "fulfilled";
 
-      /* Keep each Teams message next to the rest of its conversation, and mark who it is addressed to. */
+      /* Keep each Teams message (and each email) next to the rest of its conversation, and mark who it is addressed to. */
       var byChat = {};
       msgs.forEach(function (m) { if (m.chat) (byChat[m.chat] = byChat[m.chat] || []).push(m); });
       msgs.forEach(function (m) {
@@ -872,12 +929,14 @@
       var order = [], seenChat = {};
       fresh.forEach(function (m, i) { m.i = i; });
       fresh.forEach(function (m) {
-        if (m.chat) { if (seenChat[m.chat]) return; seenChat[m.chat] = 1; order.push({ head: "Teams " + m.kind, items: byChat[m.chat].filter(function (x) { return fresh.indexOf(x) >= 0; }) }); }
+        /* The whole thread goes in, including his own replies and messages already looked at, so a later "done" is seen. */
+        if (m.chat) { if (seenChat[m.chat]) return; seenChat[m.chat] = 1; order.push({ head: m.source === "Email" ? "Email thread" : "Teams " + m.kind, items: byChat[m.chat] }); }
         else order.push({ head: null, items: [m] });
       });
+      var pending = (state.inbox.items || []).map(function (x) { return "- " + x.id + ": " + x.text; }).join("\n");
       var list = order.map(function (g) {
         var lines = g.items.slice().sort(function (a, b) { return String(a.at).localeCompare(String(b.at)); }).map(function (m) {
-          return "[" + m.i + "] " + m.source + " (" + m.kind + ")" + (m.source === "Meeting" ? ": " : " from ") + (m.from || "unknown") +
+          return (fresh.indexOf(m) >= 0 ? "[" + m.i + "] " : "[context] ") + m.source + " (" + m.kind + ")" + (m.source === "Meeting" ? ": " : " from ") + (m.from || "unknown") +
             (m.to ? " | addressed to: " + m.to : "") + (m.subject ? " | subject: " + m.subject : "") + (m.at ? " | " + String(m.at).slice(0, 10) : "") + " | " +
             m.text.replace(/\s+/g, " ").slice(0, m.source === "Meeting" ? 1500 : 350);
         });
@@ -891,22 +950,29 @@
         "- In group chats and channels, 'you'/'team'/'can someone' is NOT Praveen unless the conversation shows the question was put to him or he took it on.\n" +
         "- Exclude newsletters, notifications that need nothing, greetings, FYIs, and other people's status updates.\n" +
         "- When unsure whether it is his, leave it out.\n\n" +
+        "Already finished — be strict: read each conversation to the end. If Praveen's own later message says it is done, sent, shared, attached, fixed, uploaded, booked, replied or 'here you go', or the requester later says thanks / got it / received / no longer needed, the item is finished: leave it out. The same goes for a deadline that has passed with the work clearly handed over. Messages marked [context] were looked at before: use them only to judge this, never as a new item.\n\n" +
         "Duplicates — be strict: his list below already has these tasks, including ones he typed in himself in his own words and ones he finished or dismissed. If an item is the same piece of work as anything on the list, even worded differently or only part of it, leave it out. Merge repeated reminders about the same thing into one item.\n\n" +
         "His projects: " + (projects || "(none)") + ".\n\n" +
-        "His list (open, recently done, and dismissed):\n" + (existing || "(empty)") + "\n\nItems:\n" + list + "\n\n" +
-        'Reply with JSON only: an array (at most 10) of {"text": short imperative task, max 70 characters, "ref": index of the main source item, ' +
+        "His list (open, recently done, and dismissed):\n" + (existing || "(empty)") + "\n\n" +
+        "Suggestions already waiting for him (id: text):\n" + (pending || "(none)") + "\n\nItems:\n" + list + "\n\n" +
+        'Reply with JSON only: {"items": an array (at most 10) of {"text": short imperative task, max 70 characters, "ref": index of the main source item, ' +
         '"owner": who must do it ("Praveen" or the other person\'s name), "evidence": max 8 words quoted or paraphrased showing it is his, ' +
-        '"same_as": the matching line from his list if it duplicates one, else null, "project": one of his project names or null, "due": "YYYY-MM-DD" if a deadline is stated, else null}. ' +
-        "Reply [] if there are none.";
+        '"same_as": the matching line from his list if it duplicates one, else null, "status": "open" or "finished" (finished if a later message shows it was done), ' +
+        '"project": one of his project names or null, "due": "YYYY-MM-DD" if a deadline is stated, else null}, ' +
+        '"finished": ids of waiting suggestions that these messages show are already done}. Use {"items": [], "finished": []} if there is nothing.';
       return sample.json(prompt).catch(function (e) { throw { sample: true, code: e && e.code, message: e && e.message }; })
-        .then(function (v) { return { found: Array.isArray(v) ? v : (v && v.items) || [], msgs: fresh, partial: partial, read: read, flowOk: flowOk, markSeen: markSeen, skippedOthers: skippedOthers, known: known }; });
+        .then(function (v) { return { found: Array.isArray(v) ? v : (v && v.items) || [], finished: (v && !Array.isArray(v) && v.finished) || [], msgs: fresh, partial: partial, read: read, flowOk: flowOk, markSeen: markSeen, skippedOthers: skippedOthers, known: known }; });
     }).then(function (r) {
-      var n = 0, dropped = 0, known = (r.known || []).slice();
+      var n = 0, dropped = 0, cleared = 0, known = (r.known || []).slice();
+      /* Suggestions from earlier scans that he has since finished: take them off. */
+      if (r.finished && r.finished.length) state.inbox.items = state.inbox.items.filter(function (x) {
+        if (r.finished.indexOf(x.id) < 0) return true; cleared++; return false;
+      });
       r.found.forEach(function (f) {
         if (!f || !f.text) return;
         var text = String(f.text).slice(0, 120), m = r.msgs[f.ref] || {};
         /* Second check on Claude's answer: drop anything owned by someone else, flagged as a repeat, or close to a task already on the list. */
-        if ((f.owner && !ME.test(String(f.owner)) && !/^(me|myself|you)$/i.test(String(f.owner))) || f.same_as ||
+        if ((f.owner && !ME.test(String(f.owner)) && !/^(me|myself|you)$/i.test(String(f.owner))) || f.same_as || /finish|done|complete/i.test(String(f.status || "")) ||
             known.some(function (k) { return similar(text, k); })) { dropped++; return; }
         var pj = f.project ? projByPrefix(String(f.project)) : null;
         var item = { id: "s" + (state.nextId++), text: text, source: m.source || "Inbox", from: m.from || "", link: m.link || "" };
@@ -921,7 +987,8 @@
       if (r.flowOk) state.inbox.lastScanFlow = started;
       var filtered = (r.skippedOthers || 0) + dropped;
       scanNote = r.read + (n ? n + " new action item" + (n === 1 ? "" : "s") + " for you." : "Nothing new that needs you.") +
-        (filtered ? " Skipped " + filtered + " meant for others or already on your list." : "") + r.partial;
+        (filtered ? " Skipped " + filtered + " meant for others, already done or already on your list." : "") +
+        (cleared ? " Removed " + cleared + " earlier suggestion" + (cleared === 1 ? "" : "s") + " you've since finished." : "") + r.partial;
       scanWarn = !!r.partial; scanning = false; state.inbox.note = scanNote;
       changed();
     }).catch(function (e) {
@@ -1015,6 +1082,17 @@
       if (!state.inbox.items.length) scanNote = null;
       changed(); return;
     }
+    if (d.sdone) {
+      var snSD = snapshot(), sd = null;
+      state.inbox.items = state.inbox.items.filter(function (x) { if (x.id === d.sdone) { sd = x; return false; } return true; });
+      if (sd) {
+        var dt = { id: sd.id.replace(/^s/, "t"), text: sd.text, sec: "done", from: "now", doneAt: today(), tag: "Work" };
+        if (sd.proj && findP(sd.proj)) dt.proj = sd.proj;
+        state.tasks.unshift(dt); showToast("Logged as done: " + sd.text, snSD);
+      }
+      if (!state.inbox.items.length) scanNote = null;
+      changed(); return;
+    }
     if (d.skip) { state.inbox.items = state.inbox.items.filter(function (x) { if (x.id === d.skip) { remember(x.text); return false; } return true; }); if (!state.inbox.items.length) scanNote = null; changed(); return; }
     if (d.skipall) { var snapS = snapshot(); state.inbox.items.forEach(function (x) { remember(x.text); }); state.inbox.items = []; scanNote = null; delete state.inbox.note; showToast("Dismissed inbox suggestions", snapS); changed(); return; }
     if (d.check) {
@@ -1030,7 +1108,7 @@
     if (d.toshop) { var ts = find(d.toshop); if (ts) { var sn1 = snapshot(); ts.sec = "shop"; delete ts.tag; openId = null; showToast("Moved to Shopping: " + ts.text, sn1); changed(); } return; }
     if (d.totask) { var tt = find(d.totask); if (tt) { var sn2 = snapshot(); tt.sec = "next"; tt.tag = "Personal"; openId = null; showToast("Moved to Next: " + tt.text, sn2); changed(); } return; }
     if (d.snooze) { var z = find(d.snooze); if (z) snoozeTask(z, root.querySelector('.task[data-id="' + z.id + '"]')); return; }
-    if (d.move) { var m = find(d.move); if (m) { m.sec = d.to; openId = null; changed(); } return; }
+    if (d.move) { var m = find(d.move); if (m) { var snM = snapshot(), clr = moveSec(m, d.to); openId = null; showToast("Moved to " + secLabel(d.to) + (clr ? " (date cleared)" : "") + ": " + m.text, snM); changed(); } return; }
     if (d.del) {
       var snapD = snapshot(), del = find(d.del);
       state.tasks = state.tasks.filter(function (x) { return x.id !== d.del; }); openId = null;
@@ -1192,7 +1270,7 @@
     state.tasks = state.tasks.filter(function (x) { return x !== t; });
     if (isDoneSec(sec) && !isDoneSec(prev)) { t.from = prev; t.doneAt = today(); if (sec === "done") spawnRepeat(t); }
     if (!isDoneSec(sec) && isDoneSec(prev)) { delete t.from; delete t.doneAt; }
-    t.sec = sec;
+    if (sec === "next" || sec === "later") moveSec(t, sec); else t.sec = sec;
     var idx = -1, i;
     if (beforeId) { for (i = 0; i < state.tasks.length; i++) if (state.tasks[i].id === beforeId) { idx = i; break; } }
     else if (atTop) { for (i = 0; i < state.tasks.length; i++) if (state.tasks[i].sec === sec) { idx = i; break; } }
@@ -1209,7 +1287,7 @@
   document.addEventListener("touchend", function (ev) { if (drag && (!ev.touches || !ev.touches.length)) endDrag(!drag.moved); });
   document.addEventListener("touchcancel", function () { if (drag) endDrag(true); });
 
-  /* Swipe a row: right = done, left = tomorrow. Vertical moves are left to the page scroll. */
+  /* Swipe a row: right = done, left = tomorrow (in Next: left = Later). Vertical moves are left to the page scroll. */
   /* Touch events drive swipes on phones (pointer events get cancelled inside the app's webview); the mouse uses pointer events. */
   var swipe = null;
   function beginSwipe(target, x, y, id) {
@@ -1219,7 +1297,7 @@
     var li = main.closest(".task");
     if (!li || li.classList.contains("editing") || li.classList.contains("open") || li.classList.contains("done") || li.classList.contains("ghost")) return;
     var t = find(li.dataset.id); if (!t || isDoneSec(t.sec)) return;
-    swipe = { li: li, main: main, t: t, x0: x, y0: y, dx: 0, on: false, pid: id, w: li.offsetWidth, left: t.sec !== "shop" };
+    swipe = { li: li, main: main, t: t, x0: x, y0: y, dx: 0, on: false, pid: id, w: li.offsetWidth, left: t.sec !== "shop", later: t.sec === "next" };
   }
   /* Returns true while the gesture is a horizontal swipe (caller then blocks native scrolling). */
   function moveSwipe(x, y) {
@@ -1234,7 +1312,7 @@
     if (dx < 0 && !swipe.left) dx = 0;
     swipe.dx = dx;
     var lim = Math.min(100, swipe.w * .3), p = Math.min(1, Math.abs(dx) / lim);
-    swipe.li.classList.toggle("sw-r", dx > 0); swipe.li.classList.toggle("sw-l", dx < 0);
+    swipe.li.classList.toggle("sw-r", dx > 0); swipe.li.classList.toggle("sw-l", dx < 0 && !swipe.later); swipe.li.classList.toggle("sw-later", dx < 0 && swipe.later);
     var armed = Math.abs(dx) >= lim;
     if (armed && !swipe.armed) buzz(8);
     swipe.armed = armed; swipe.li.classList.toggle("sw-armed", armed);
@@ -1247,11 +1325,11 @@
     suppressClick = true; setTimeout(function () { suppressClick = false; }, 400);
     if (!cancel && s.armed) {
       s.main.style.transition = "transform .22s ease"; s.main.style.transform = "translateX(" + (s.dx > 0 ? s.w : -s.w) + "px)";
-      if (s.dx > 0) completeTask(s.t, s.li, snapshot(), s.li.querySelector(".check"), true); else snoozeTask(s.t, s.li);
+      if (s.dx > 0) completeTask(s.t, s.li, snapshot(), s.li.querySelector(".check"), true); else snoozeTask(s.t, s.li, s.later);
       return;
     }
     s.li.classList.add("swipe-back"); s.main.style.transform = "";
-    setTimeout(function () { s.li.classList.remove("swiping", "swipe-back", "sw-r", "sw-l", "sw-armed"); }, 220);
+    setTimeout(function () { s.li.classList.remove("swiping", "swipe-back", "sw-r", "sw-l", "sw-later", "sw-armed"); }, 220);
   }
   root.addEventListener("touchstart", function (ev) {
     if (ev.touches.length !== 1) { endSwipe(true); return; }
