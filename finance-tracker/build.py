@@ -26,10 +26,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 def gaps(tx):
     """Notes shown at the top of the dashboard and on the workbook's Notes sheet."""
     out = []
-    if any(t.get("source") == "HDFC card email alerts" for t in tx):
-        out.append({"title": "HDFC card purchases since 15 Oct come from email alerts.",
-                    "detail": "They'll be checked against the statement that arrives around 15–18 Nov. "
-                              "Anything HDFC didn't send an alert for will only show up then."})
+    pending = [t["date"] for t in tx if "email alerts" in (t.get("source") or "")]
+    if pending:
+        out.append({"title": "The newest transactions come from email alerts.",
+                    "detail": "They're checked against each bank or card statement when it arrives. "
+                              "Anything the bank didn't send an alert for will only show up then."})
     unsure = [t for t in tx if t["merchant"] == "Swiggy Dineout" and t.get("review")]
     if unsure:
         amounts = ", ".join(f"₹{t['amount']:,.0f} ({t['date'][8:]}/{t['date'][5:7]})" for t in unsure)

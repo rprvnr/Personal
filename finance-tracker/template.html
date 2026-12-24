@@ -191,7 +191,7 @@ td select { background: var(--surface-2); border: 1px solid var(--line); border-
   <section class="card">
     <h2>Transactions</h2>
     <div class="filters">
-      <input id="q" type="search" placeholder="Search merchant or narration" aria-label="Search transactions">
+      <input id="q" type="search" placeholder="Search merchant, narration or note" aria-label="Search transactions">
       <select id="fcat" aria-label="Category"></select>
       <select id="facct" aria-label="Account"></select>
       <select id="fstate" aria-label="Show">
@@ -379,7 +379,7 @@ function renderTable() {
     const e = eff(t);
     if (catFilter && e.cat !== catFilter) continue;
     if (acct && t.account !== acct) continue;
-    if (q && !(t.merchant + " " + t.desc).toLowerCase().includes(q)) continue;
+    if (q && !(t.merchant + " " + t.desc + " " + (t.note || "")).toLowerCase().includes(q)) continue;
     if (st === "counted" && !e.inc) continue;
     if (st === "excluded" && e.inc) continue;
     if (st === "review" && !(t.review && !e.edited)) continue;

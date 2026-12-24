@@ -224,6 +224,10 @@ def parse_alerts(path):
     return out
 
 
+def days_between(a, b):
+    return (datetime.strptime(b, "%Y-%m-%d") - datetime.strptime(a, "%Y-%m-%d")).days
+
+
 def next_month(month):
     y, m = int(month[:4]), int(month[5:7])
     y, m = (y + 1, 1) if m == 12 else (y, m + 1)
@@ -313,7 +317,16 @@ def main(data_dir, out_path):
     # 2. Alert rows for dates no statement covers yet.
     alerts_path = os.path.join(data_dir, "alerts.csv")
     if os.path.exists(alerts_path):
-        rows.extend(r for r in parse_alerts(alerts_path) if r["date"] > coverage.get(r["account"], ""))
+        for r in parse_alerts(alerts_path):
+            end = coverage.get(r["account"], "")
+            if r["date"] > end:
+                rows.append(r)
+            elif r["account"] in card_stmts and days_between(r["date"], end) <= 3 and not any(
+                    b["account"] == r["account"] and b["dir"] == r["dir"] and abs(b["amount"] - r["amount"]) < 0.01
+                    and abs(days_between(b["date"], r["date"])) <= 3 for b in statement_rows):
+                # Swiped just before the statement closed but posted after it: on the next bill.
+                r["unbilled"] = True
+                rows.append(r)
     snap_out = os.environ.get("SNAPSHOT_OUT")
     if snap_out:
         start = os.environ.get("TRACK_FROM")
@@ -384,7 +397,7 @@ def positions(all_rows, extra_path):
         out["banks"].append({"account": acct, "balance": round(now, 2), "as_of": last,
                              "statement_date": b["date"], "statement_balance": b["balance"]})
     for acct, c in sorted(card_stmts.items()):
-        later = [r for r in all_rows if r["account"] == acct and r["date"] > c["date"]]
+        later = [r for r in all_rows if r["account"] == acct and (r["date"] > c["date"] or r.get("unbilled"))]
         spent = sum(r["amount"] for r in later if r["dir"] == "out")
         credits = sum(r["amount"] for r in later if r["dir"] == "in")
         out["cards"].append({

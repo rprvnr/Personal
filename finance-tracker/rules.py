@@ -159,6 +159,8 @@ def clean_merchant(desc):
         return re.sub(r"^(NOIDA|GURUGRAM|GURGAON|MUMBAI|BANGALORE|BENGALURU|MANGALORE|CHENNAI) ", "",
                       m.group(1)).strip().title()
     d = PREFIX.sub("", d)
+    d = re.sub(r"^UPI-(AUTOPAY-)?", "", d)   # email alerts: "UPI-NAME" or "UPI-NAME-BANKHANDLE"
+    d = re.sub(r"-(OKBIZAXIS|KOTAK|PTYS?|YBL|OK[A-Z]+|PAYTM)$", "", d)
     d = d.split(",")[0]
     d = re.sub(r"\s+\d{5,}$", "", d)
     return d.strip().title()[:40]
